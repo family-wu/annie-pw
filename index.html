@@ -134,6 +134,7 @@ const CONFIG = {
   STORE_ID: 'annie',                  // 這台裝置記住通行碼用的名稱
   IDLE_MINUTES: 5,
   DEFAULT_CATS: ['Annie', 'FULL MOON 店裡', 'GaGa', 'GaGa 媽媽（咪）', 'GaGa 爸爸', '秀珠', 'Sky', '未分類'],
+  SYNC_FROM: { name: 'GaGa 專用密碼本', gasUrl: 'https://script.google.com/macros/s/AKfycbwP6doVeBnKr9Anyp-P6svqcQUKyskUR1oc-BVfm0upaRz_4jfF9wvxa4x0xsChJjl6/exec', storeId: 'gaga' },
   IMPORT_SKIP: []                     // 從 Word 匯入時預設不勾選的分類（可自行加入）
 };
 // =========================================
@@ -352,6 +353,7 @@ function showMenu() {
   openModal(`<h2>更多</h2>
     <button class="btn ghost menu-btn" onclick="closeModal();refresh()">🔄　重新整理（抓取最新資料）</button>
     <button class="btn ghost menu-btn" onclick="showAutoTidy()">⚡　自動整理帳號密碼</button>
+    ${CONFIG.SYNC_FROM ? `<button class="btn ghost menu-btn" onclick="showSyncFrom()">📥　從 ${esc(CONFIG.SYNC_FROM.name)}同步</button>` : ''}
     <button class="btn ghost menu-btn" onclick="showSettings()">⚙️　設定（分類、匯入、主密碼、備份）</button>
     <button class="btn ghost menu-btn" onclick="closeModal()">取消</button>`);
 }
@@ -525,6 +527,92 @@ async function applyTidy() {
     });
     closeModal(); renderList(); toast(`已整理 ${pick.length} 筆`);
   } catch (e) { setBtn('#t-go', false, '套用'); toast('儲存失敗：' + errText(e)); }
+}
+// ---------- 從另一本密碼本同步（只在這台裝置上解密、比對） ----------
+let SYNC = null;
+function otherKey() { try { return (JSON.parse(localStorage.getItem('pwbook:' + CONFIG.SYNC_FROM.storeId) || '{}')).appKey || ''; } catch (e) { return ''; } }
+function showSyncFrom() {
+  const src = CONFIG.SYNC_FROM, hasKey = !!otherKey();
+  openModal(`<h2>📥 從 ${esc(src.name)}同步</h2>
+    <p class="note">會讀取 ${esc(src.name)}的資料，把<b>新增</b>和<b>有修改</b>的項目帶進 Annie 密碼本。套用前會先讓你確認。<br>
+    GaGa 版刪掉的資料，這裡不會跟著刪除。</p>
+    ${hasKey ? '<p class="note">✅ 這台裝置已經有 GaGa 版的通行碼。</p>' : `<label>${esc(src.name)}的通行碼</label><input id="sy-key" type="password" autocomplete="off" autocapitalize="off">`}
+    <label>${esc(src.name)}的主密碼</label><input id="sy-pw" type="password" autocomplete="off" onkeydown="if(event.key==='Enter')loadSyncFrom()">
+    <div id="sy-msg" class="msg"></div>
+    <div class="sheet-actions"><button class="btn ghost" onclick="closeModal()">取消</button><button class="btn" id="sy-go" onclick="loadSyncFrom()">讀取並比對</button></div>`, true);
+  setTimeout(() => { const e = $('#sy-key') || $('#sy-pw'); if (e) e.focus(); }, 60);
+}
+const normT = t => String(t || '').replace(/\s+/g, '').toLowerCase();
+async function loadSyncFrom() {
+  const src = CONFIG.SYNC_FROM;
+  const key = $('#sy-key') ? $('#sy-key').value.trim() : otherKey();
+  const pw = $('#sy-pw').value;
+  if (!key) return msg('請輸入通行碼', '#sy-msg');
+  if (!pw) return msg('請輸入主密碼', '#sy-msg');
+  setBtn('#sy-go', true, '讀取中…'); msg('', '#sy-msg');
+  try {
+    const r = await fetch(src.gasUrl, { method: 'POST', redirect: 'follow', body: JSON.stringify({ key, action: 'load' }) });
+    const d = await r.json();
+    if (d.error === 'BAD_KEY') throw new Error('通行碼不正確');
+    if (d.error) throw new Error(d.error);
+    if (!d.exists) throw new Error(src.name + '還沒有資料');
+    const f = JSON.parse(d.content);
+    let other;
+    try { other = await decryptJSON(await deriveKey(pw, f.salt, f.iter || ITER), f.data); } catch (e) { throw new Error('主密碼不正確'); }
+    if ($('#sy-key')) { try { const o = JSON.parse(localStorage.getItem('pwbook:' + src.storeId) || '{}'); o.appKey = key; localStorage.setItem('pwbook:' + src.storeId, JSON.stringify(o)); } catch (e) {} }
+    buildSync(other.items || []);
+  } catch (e) { setBtn('#sy-go', false, '讀取並比對'); msg(errText(e), '#sy-msg'); }
+}
+function buildSync(srcItems) {
+  const mine = S.vault.items, out = [];
+  for (const o of srcItems) {
+    let m = mine.find(x => x.srcId === o.id);
+    if (!m) m = mine.find(x => !x.srcId && x.cat === o.cat && normT(x.title) === normT(o.title));
+    if (!m) m = mine.find(x => !x.srcId && normT(x.title) === normT(o.title) && normT(x.user) === normT(o.user) && (o.user || ''));
+    if (!m) { out.push({ type: 'new', o }); continue; }
+    const diff = ['title', 'user', 'pass', 'url', 'note', 'cat'].filter(k => String(m[k] || '') !== String(o[k] || ''));
+    if (diff.length) out.push({ type: 'upd', o, m, diff });
+    else if (m.srcId !== o.id) out.push({ type: 'link', o, m });
+  }
+  SYNC = out;
+  const nNew = out.filter(x => x.type === 'new').length, nUpd = out.filter(x => x.type === 'upd').length;
+  const lbl = { title: '名稱', user: '帳號', pass: '密碼', url: '網址', note: '內容', cat: '分類' };
+  const rows = out.map((x, n) => x.type === 'link' ? '' : `<div class="ar"><input type="checkbox" class="sy-cb" value="${n}" checked onchange="updSyncBtn()">
+      <div class="main"><div class="t">${x.type === 'new' ? '<span class="badge">新增</span>' : '<span class="badge" style="background:#fff3d6;color:#8a5a00">更新</span>'} ${esc(x.o.title)} <span class="badge">${esc(x.o.cat)}</span></div>
+      ${x.type === 'upd' ? `<div class="kv">會更新：${x.diff.map(k => lbl[k]).join('、')}</div>` : `<div class="kv">${esc(x.o.user || '')}</div>`}</div></div>`).join('');
+  $('#modal-root .modal').innerHTML = `<h2>📥 比對結果</h2>
+    <p class="note">${nNew || nUpd ? `新增 <b>${nNew}</b> 筆、更新 <b>${nUpd}</b> 筆。不想同步的請取消勾選。更新會用 GaGa 版的內容取代 Annie 版那一筆。` : '兩邊的資料已經一樣，不需要同步。'}</p>
+    ${nNew || nUpd ? `<div style="display:flex;gap:8px;margin:6px 0"><button class="btn ghost small" onclick="document.querySelectorAll('.sy-cb').forEach(x=>x.checked=true);updSyncBtn()">全選</button>
+      <button class="btn ghost small" onclick="document.querySelectorAll('.sy-cb').forEach(x=>x.checked=false);updSyncBtn()">全不選</button></div>` : ''}
+    <div>${rows}</div>
+    <div class="sheet-actions"><button class="btn ghost" onclick="closeModal()">${nNew || nUpd ? '取消' : '關閉'}</button>
+      ${nNew || nUpd ? '<button class="btn" id="sy-apply" onclick="applySync()">套用</button>' : ''}</div>`;
+  if (nNew || nUpd) updSyncBtn(); else if (out.length) applySync(true);
+}
+function updSyncBtn() { const n = document.querySelectorAll('.sy-cb:checked').length; const b = $('#sy-apply'); if (b) { b.textContent = n ? `套用 ${n} 筆` : '套用'; b.disabled = !n; } }
+async function applySync(silent) {
+  const picked = new Set(Array.from(document.querySelectorAll('.sy-cb:checked')).map(x => +x.value));
+  const todo = SYNC.filter((x, n) => x.type === 'link' || picked.has(n));
+  if (!todo.length) return;
+  if (!silent) setBtn('#sy-apply', true, '同步中…');
+  const t = nowStr(); let cnt = 0;
+  try {
+    await mutate(v => {
+      for (const x of todo) {
+        const o = x.o;
+        if (x.type === 'new') {
+          if (v.items.some(y => y.srcId === o.id)) continue;
+          v.items.push({ id: newId(), srcId: o.id, cat: o.cat, title: o.title, user: o.user || '', pass: o.pass || '', url: o.url || '', note: o.note || '', fav: false, updated: t });
+          if (!v.cats.includes(o.cat)) v.cats.push(o.cat); cnt++;
+        } else {
+          const y = v.items.find(z => z.id === x.m.id); if (!y) continue;
+          y.srcId = o.id;
+          if (x.type === 'upd') { Object.assign(y, { cat: o.cat, title: o.title, user: o.user || '', pass: o.pass || '', url: o.url || '', note: o.note || '', updated: t }); if (!v.cats.includes(o.cat)) v.cats.push(o.cat); cnt++; }
+        }
+      }
+    });
+    if (!silent) { closeModal(); renderList(); toast(`已同步 ${cnt} 筆`); }
+  } catch (e) { if (!silent) { setBtn('#sy-apply', false, '套用'); toast('儲存失敗：' + errText(e)); } }
 }
 async function toggleFav(id) {
   const now = !(item(id) || {}).fav;
