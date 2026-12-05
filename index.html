@@ -110,6 +110,14 @@ label{display:block;font-size:13px;color:var(--muted);margin:12px 0 4px}
 .qline .btn{padding:5px 8px;font-size:13px}
 .sheet-actions{position:sticky;bottom:-28px;background:var(--card);padding:12px 0 6px;margin-top:14px;border-top:1px solid var(--line);display:flex;gap:8px}
 .sheet-actions .btn{flex:1}
+.banner{display:flex;align-items:center;gap:10px;background:#fff8e6;border:1px solid #f1dfae;border-radius:12px;padding:10px 12px;margin-top:12px;font-size:14px;color:#6b5517}
+.banner .btn{white-space:nowrap}
+.ar{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px dashed var(--line)}
+.ar input[type=checkbox]{width:20px;height:20px;margin-top:2px;flex:none}
+.ar .main{flex:1;min-width:0}
+.ar .t{font-weight:600}
+.ar .kv{font-size:14px;color:var(--muted);word-break:break-all}
+.ar .kv b{color:var(--ink);font-weight:500;font-family:ui-monospace,Menlo,Consolas,monospace}
 .prev{max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:14px;line-height:1.7}
 </style>
 </head>
@@ -343,6 +351,7 @@ function showMain() {
 function showMenu() {
   openModal(`<h2>更多</h2>
     <button class="btn ghost menu-btn" onclick="closeModal();refresh()">🔄　重新整理（抓取最新資料）</button>
+    <button class="btn ghost menu-btn" onclick="showAutoTidy()">⚡　自動整理帳號密碼</button>
     <button class="btn ghost menu-btn" onclick="showSettings()">⚙️　設定（分類、匯入、主密碼、備份）</button>
     <button class="btn ghost menu-btn" onclick="closeModal()">取消</button>`);
 }
@@ -397,6 +406,7 @@ function renderList() {
     if (!cats.length) { $('#list').innerHTML = '<div class="empty">還沒有資料<br>按右下角「＋ 新增」，或從「⋯ → 設定」裡「從 Word 匯入」</div>'; return; }
     $('#list').innerHTML =
       (favs.length ? `<div class="sec">⭐ 常用</div>${rowsHtml(favs, true)}` : '') +
+      (tidyCount() ? `<div class="banner"><span style="flex:1">⚡ 有 <b>${tidyCount()}</b> 筆的帳號密碼還混在「內容」裡</span><button class="btn small" onclick="showAutoTidy()">一鍵整理</button></div>` : '') +
       `<div class="sec">分類</div><div class="grid" style="margin-top:0">${cats.map(c =>
         `<button class="tile" data-cat="${esc(c)}" onclick="goCat(this.dataset.cat)"><div class="ic">${catIcon(c)}</div><div class="nm">${esc(c)}</div><div class="ct">${counts[c]} 筆</div></button>`).join('')}</div>` +
       (favs.length ? '' : '<p class="note" style="margin-top:14px">小提示：打開任何一筆，按右上角 ☆ 就能加到「常用」，以後打開首頁就看得到。</p>');
@@ -433,6 +443,88 @@ function detailHtml(i) {
     ${(!i.user && !i.pass && lines.length) ? `<div class="tip">💡 這筆的帳號密碼都放在「內容」裡。按右上角「編輯」，用「快速整理」就能把帳號、密碼放到專用欄位，密碼會自動隱藏，複製也更方便。</div>` : ''}
     <p class="note" style="margin-top:14px">最後更新：${esc(i.updated || '')}</p>
     <button class="btn ghost small" style="color:var(--danger);margin-top:4px" onclick="askDelete('${i.id}')">刪除這筆</button>`;
+}
+// ---------- 一鍵自動整理（只在這台裝置上判斷） ----------
+const SEP = '(?:\\s*[:：=]\\s*|\\s+|(?=[A-Za-z0-9!@#$%^&*._+-]))';
+const LBL_USER = new RegExp('^(?:帳號|帳戶|账号|用戶名|使用者名稱|使用者|登入帳號|會員帳號|ID|account|acct|user(?:name)?|login|e-?mail|信箱)' + SEP, 'i');
+const LBL_PASS = new RegExp('^(?:密碼|密码|登入密碼|pw|pwd|pass(?:word)?|passcode|PIN)' + SEP, 'i');
+const LBL_URL = new RegExp('^(?:網址|網站|url|website)' + SEP, 'i');
+const isEmail = l => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(l);
+const isPhone = l => /^(?:\+?886-?|0)9\d{2}-?\d{3}-?\d{3}$/.test(l.replace(/\s/g, ''));
+const isUrl = l => /^(?:https?:\/\/|www\.)\S+$/i.test(l);
+const isPw = l => l.length >= 3 && l.length <= 40 && !/\s/.test(l) && !/[一-鿿]/.test(l) && !isEmail(l) && !isUrl(l);
+function tidySuggest(i) {
+  if (i.user || i.pass) return null;
+  const lines = (i.note || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (!lines.length) return null;
+  let user = '', pass = '', url = '', unsure = false; const used = new Set();
+  lines.forEach((l, k) => {
+    if (!pass && LBL_PASS.test(l)) { const v = l.replace(LBL_PASS, '').trim(); if (v) { pass = v; used.add(k); return; } }
+    if (!user && LBL_USER.test(l)) { const v = l.replace(LBL_USER, '').trim(); if (v) { user = v; used.add(k); return; } }
+    if (!url && LBL_URL.test(l)) { const v = l.replace(LBL_URL, '').trim(); if (v) { url = v; used.add(k); return; } }
+  });
+  if (!url) { const k = lines.findIndex((l, n) => !used.has(n) && isUrl(l)); if (k >= 0) { url = lines[k]; used.add(k); } }
+  let uk = -1;
+  if (!user) { uk = lines.findIndex((l, n) => !used.has(n) && (isEmail(l) || isPhone(l))); if (uk >= 0) { user = lines[uk]; used.add(uk); } }
+  else uk = lines.findIndex(l => LBL_USER.test(l));
+  if (!pass) {
+    if (uk >= 0 && uk + 1 < lines.length && !used.has(uk + 1) && isPw(lines[uk + 1])) { pass = lines[uk + 1]; used.add(uk + 1); }
+    else {
+      const rest = lines.map((l, n) => n).filter(n => !used.has(n) && isPw(lines[n]));
+      if (user && rest.length === 1) { pass = lines[rest[0]]; used.add(rest[0]); }
+      else if (!user && lines.length === 2 && rest.length === 2) { user = lines[0]; pass = lines[1]; used.add(0); used.add(1); unsure = true; }
+      else if (!user && rest.length === 1 && lines.filter((l, n) => !used.has(n)).length === 1) { pass = lines[rest[0]]; used.add(rest[0]); unsure = true; }
+    }
+  }
+  if (!user && !pass) return null;
+  return { user, pass, url, note: lines.filter((l, n) => !used.has(n)).join('\n'), unsure };
+}
+function tidyCount() { return S.vault ? S.vault.items.filter(i => tidySuggest(i)).length : 0; }
+function maskPw(p) { return p.length <= 2 ? '••' : p.slice(0, 2) + '•'.repeat(Math.min(p.length - 2, 8)); }
+let TIDY = [];
+function showAutoTidy() {
+  TIDY = S.vault.items.map(i => ({ i, s: tidySuggest(i) })).filter(x => x.s)
+    .sort((a, b) => (a.i.cat + a.i.title).localeCompare(b.i.cat + b.i.title, 'zh-Hant'));
+  if (!TIDY.length) { openModal(`<h2>⚡ 自動整理</h2><p class="note">目前沒有需要整理的資料，或是剩下的資料我判斷不出帳號密碼，可以打開那一筆用「編輯 → 快速整理」手動處理。</p><div class="btn-row"><button class="btn" onclick="closeModal()">好</button></div>`); return; }
+  openModal(`<h2>⚡ 自動整理帳號密碼</h2>
+    <p class="note">我從 ${TIDY.length} 筆資料的「內容」裡找到帳號或密碼。請確認後按「套用」，不對的取消勾選即可（之後也能再用「編輯」修改）。標「請確認」的是比較沒把握的。</p>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:6px 0">
+      <label style="display:flex;align-items:center;gap:8px;color:var(--ink);font-size:14px;margin:0"><input type="checkbox" id="t-show" style="width:auto" onchange="renderTidy()"> 顯示完整密碼</label>
+      <button class="btn ghost small" onclick="document.querySelectorAll('.t-cb').forEach(x=>x.checked=true);updTidyBtn()">全選</button>
+      <button class="btn ghost small" onclick="document.querySelectorAll('.t-cb').forEach(x=>x.checked=false);updTidyBtn()">全不選</button></div>
+    <div id="t-list"></div>
+    <div class="sheet-actions"><button class="btn ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="t-go" onclick="applyTidy()">套用</button></div>`, true);
+  renderTidy();
+}
+function renderTidy() {
+  const show = $('#t-show') && $('#t-show').checked;
+  const checked = new Set(Array.from(document.querySelectorAll('.t-cb')).filter(x => x.checked).map(x => +x.value));
+  const first = !document.querySelector('.t-cb');
+  $('#t-list').innerHTML = TIDY.map((x, n) => `<div class="ar"><input type="checkbox" class="t-cb" value="${n}" ${first ? (x.s.unsure ? '' : 'checked') : (checked.has(n) ? 'checked' : '')} onchange="updTidyBtn()">
+    <div class="main"><div class="t">${esc(x.i.title)} <span class="badge">${esc(x.i.cat)}</span>${x.s.unsure ? ' <span class="badge" style="background:#fdecea;color:var(--danger)">請確認</span>' : ''}</div>
+      ${x.s.user ? `<div class="kv">帳號 → <b>${esc(x.s.user)}</b></div>` : ''}
+      ${x.s.pass ? `<div class="kv">密碼 → <b>${esc(show ? x.s.pass : maskPw(x.s.pass))}</b></div>` : ''}
+      ${x.s.url ? `<div class="kv">網址 → <b>${esc(x.s.url)}</b></div>` : ''}
+      ${x.s.note ? `<div class="kv">內容留下：${esc(x.s.note.split('\n').join('｜'))}</div>` : ''}</div></div>`).join('');
+  updTidyBtn();
+}
+function updTidyBtn() { const n = document.querySelectorAll('.t-cb:checked').length; const b = $('#t-go'); b.textContent = n ? `套用 ${n} 筆` : '套用'; b.disabled = !n; }
+async function applyTidy() {
+  const pick = Array.from(document.querySelectorAll('.t-cb:checked')).map(x => TIDY[+x.value]);
+  if (!pick.length) return;
+  setBtn('#t-go', true, '整理中…');
+  const t = nowStr();
+  try {
+    await mutate(v => {
+      pick.forEach(({ i, s: sg }) => {
+        const x = v.items.find(y => y.id === i.id);
+        if (!x || x.user || x.pass) return;
+        x.user = sg.user; x.pass = sg.pass; if (sg.url && !x.url) x.url = sg.url; x.note = sg.note; x.updated = t;
+      });
+    });
+    closeModal(); renderList(); toast(`已整理 ${pick.length} 筆`);
+  } catch (e) { setBtn('#t-go', false, '套用'); toast('儲存失敗：' + errText(e)); }
 }
 async function toggleFav(id) {
   const now = !(item(id) || {}).fav;
